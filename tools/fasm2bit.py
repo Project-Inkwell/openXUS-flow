@@ -52,18 +52,36 @@ def load(database, fabric, part):
     return grid, frames, segbits, defaults, functions
 
 
+_INDEXED = re.compile(r"^(.+)\[(\d+)\]$")
+_VERILOG_LIT = re.compile(r"^(?:(\d+)'([hHbBdD])([0-9a-fA-F_]+)|0[xX]([0-9a-fA-F_]+))$")
+
+
+def _setting(settings, name):
+    """Look up a setting, expanding integer attributes into bit indices on demand."""
+    value = settings.get(name)
+    if value is not None:
+        return value
+    m = _INDEXED.match(name)
+    if not m:
+        return None
+    base = settings.get(m.group(1))
+    if base is not None and base.isdigit():
+        return "1" if (int(base) >> int(m.group(2))) & 1 else "0"
+    return None
+
+
 def evaluate(function, settings):
     """A rule #38 function's bit for a tile's settings; None where it met
     no such combination."""
     if "constant" in function:
         return function["constant"] == 1
     if "table" in function:
-        key = [settings.get(name) for name in function["table"]]
+        key = [_setting(settings, name) for name in function["table"]]
         for values, bit in function["entries"]:
             if values == key:
                 return bit == 1
         return None
-    selected = settings.get(function["case"])
+    selected = _setting(settings, function["case"])
     for value, inner in function["cases"]:
         if value == selected:
             return evaluate(inner, settings)
@@ -164,7 +182,20 @@ def assemble(database, fabric, part, fasm):
                     for k in range(low, high + 1):
                         into[0]["%d/%s/%s[%d]" % (slot, element, attribute, k)] = bits[len(bits) - 1 - (k - low)]
             elif settled.group(5) is not None:
-                into[0]["%d/%s/%s" % (slot, element, attribute)] = settled.group(5)
+                val = settled.group(5)
+                base_key = "%d/%s/%s" % (slot, element, attribute)
+                into[0][base_key] = val
+                lit = _VERILOG_LIT.match(val)
+                if lit:
+                    if lit.group(4) is not None:
+                        digits = lit.group(4).replace("_", "")
+                        width, num = len(digits) * 4, int(digits, 16)
+                    else:
+                        width = int(lit.group(1))
+                        radix = {"h": 16, "b": 2, "d": 10}[lit.group(2).lower()]
+                        num = int(lit.group(3).replace("_", ""), radix)
+                    for k in range(width):
+                        into[0]["%s[%d]" % (base_key, k)] = "1" if (num >> k) & 1 else "0"
         if match:
             high, low, bits = int(match.group(2)), int(match.group(3)), match.group(5)
             for k in range(low, high + 1):

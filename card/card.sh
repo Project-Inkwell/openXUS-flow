@@ -35,7 +35,7 @@ PART=xcku3p-ffvb676-2-e
 SERV_COMMIT=f200eb2
 PICORV32_COMMIT=ef203c2
 # The seed SERV is placed with: see the README (Timing).
-SERV_SEED=2
+SERV_SEED=4
 mkdir -p "$WORK"
 run() { podman run --rm --userns=keep-id -v "$NEXTPNR":/src -v "$WORK":/work -w /work "$IMAGE" sh -c "$1"; }
 
