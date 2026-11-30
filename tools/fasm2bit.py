@@ -57,16 +57,20 @@ _VERILOG_LIT = re.compile(r"^(?:(\d+)'([hHbBdD])([0-9a-fA-F_]+)|0[xX]([0-9a-fA-F
 
 
 def _setting(settings, name):
-    """Look up a setting, expanding integer attributes into bit indices on demand."""
+    """Look up a setting, expanding integer attributes into bit indices on
+    demand: `attr[k]`, and `attr-1[k]` for one less than a count from one."""
     value = settings.get(name)
     if value is not None:
         return value
     m = _INDEXED.match(name)
     if not m:
         return None
-    base = settings.get(m.group(1))
-    if base is not None and base.isdigit():
-        return "1" if (int(base) >> int(m.group(2))) & 1 else "0"
+    attribute, less = m.group(1), 0
+    if attribute.endswith("-1"):
+        attribute, less = attribute[:-2], 1
+    base = settings.get(attribute)
+    if base is not None and base.isdigit() and int(base) >= less:
+        return "1" if ((int(base) - less) >> int(m.group(2))) & 1 else "0"
     return None
 
 
