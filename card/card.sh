@@ -15,20 +15,36 @@
 # Says PASS or FAIL for each and exits non-zero if any failed. Only the
 # volatile configuration memory is written: never the flash.
 #
-#   RIG      the rig's ssh address (required); `cfg` (tools/ch347) built in
-#            ~/opt/src there
+#   RIG      the rig's ssh address (required unless OFFLINE=1); `cfg`
+#            (tools/ch347) built in ~/opt/src there
+#   OFFLINE  if 1, build, check FASM, assemble bitstream and stop before loading
 #   WORK     where builds go (default ~/.cache/openxus-flow)
 #   NEXTPNR  the nextpnr checkout (default the `nextpnr` submodule)
 #   DB       the database (default the `db` submodule's xcku3p)
+#   TIMING   timing directory for speed-grade delays (default auto-detected
+#            under ~/.cache/kraken-ultrascale; set to `none` for untimed)
+#   KRAKEN   path to `kraken` binary for `check-fasm` (auto-detected if present;
+#            set to `none` to skip)
 #   IMAGE    the image yosys and nextpnr build and run in (default
 #            localhost/openxus-flow, built from the Containerfile)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(dirname "$HERE")
-RIG=${RIG:?set RIG to the rig ssh address}
+OFFLINE=${OFFLINE:-0}
+if [ "$OFFLINE" != 1 ]; then
+    RIG=${RIG:?set RIG to the rig ssh address (or OFFLINE=1)}
+fi
 WORK=${WORK:-$HOME/.cache/openxus-flow}
 NEXTPNR=${NEXTPNR:-$REPO/nextpnr}
 DB=${DB:-$REPO/db/xcku3p}
+DEFAULT_TIMING=$HOME/.cache/kraken-ultrascale/export/xcku3p/timing-layout-2/timing
+if [ "${TIMING:-auto}" = auto ]; then
+    [ -d "$DEFAULT_TIMING" ] && TIMING=$DEFAULT_TIMING || TIMING=none
+fi
+DEFAULT_KRAKEN=$HOME/code/kraken/kraken-2/target/release/kraken
+if [ "${KRAKEN:-auto}" = auto ]; then
+    [ -x "$DEFAULT_KRAKEN" ] && KRAKEN=$DEFAULT_KRAKEN || KRAKEN=none
+fi
 IMAGE=${IMAGE:-localhost/openxus-flow}
 TOOLS=$REPO/tools
 PART=xcku3p-ffvb676-2-e
@@ -49,36 +65,59 @@ run 'mkdir -p nextpnr-build && cd nextpnr-build && { [ -f build.ninja ] || cmake
 if [ ! -f "$DB/xcku3p/nodes.txt" ] || [ "$DB/xcku3p/nodes.txt.zst" -nt "$DB/xcku3p/nodes.txt" ]; then
     zstd -q -d -f "$DB/xcku3p/nodes.txt.zst" -o "$DB/xcku3p/nodes.txt" || exit 1
 fi
-# The chipdb, made again when the database or the generator changed.
-newest=$(find "$DB" "$NEXTPNR/himbaechel/uarch/xilinx/gen" -newer "$WORK/ku3p.bin" -type f 2>/dev/null | head -1)
-if [ ! -f "$WORK/ku3p.bin" ] || [ -n "$newest" ]; then
-    echo "chipdb from $DB"
+# The chipdb, made again when the database, generator, or timing dir changed.
+timing_stamp=$(cat "$WORK/ku3p.timing" 2>/dev/null || true)
+watch="$DB $NEXTPNR/himbaechel/uarch/xilinx/gen"
+[ "$TIMING" != none ] && watch="$watch $TIMING"
+newest=$(find $watch -newer "$WORK/ku3p.bin" -type f 2>/dev/null | head -1)
+if [ ! -f "$WORK/ku3p.bin" ] || [ -n "$newest" ] || [ "$timing_stamp" != "$TIMING" ]; then
+    echo "chipdb from $DB (timing: $TIMING)"
+    timing_arg=""
+    [ "$TIMING" != none ] && timing_arg="--timing $TIMING"
     PYTHONPATH=$NEXTPNR/himbaechel python3 "$NEXTPNR/himbaechel/uarch/xilinx/gen/xilinx_gen.py" --xray "$DB" --metadata "$DB" \
-        --device xcku3p --bba "$WORK/ku3p.bba" > "$WORK/ku3p-gen.log" 2>&1 || { echo "the generator failed: $WORK/ku3p-gen.log"; exit 1; }
+        --device xcku3p $timing_arg --bba "$WORK/ku3p.bba" > "$WORK/ku3p-gen.log" 2>&1 || { echo "the generator failed: $WORK/ku3p-gen.log"; exit 1; }
     rm -f "$WORK/ku3p.bin"
     run 'nextpnr-build/bba/bbasm --l ku3p.bba ku3p.bin' || exit 1
+    printf '%s\n' "$TIMING" > "$WORK/ku3p.timing"
 fi
 
 # One design: synthesised, placed and routed, assembled, its registers'
-# places in a readback written, loaded. $1 the design, $2 yosys's sources,
-# $3 what synthesis may not use (the design's memories as registers by
-# default), $4 nextpnr's seed (none by default: nextpnr's own first state).
+# places in a readback written, and (unless OFFLINE=1) loaded. $1 the design,
+# $2 yosys's sources, $3 what synthesis may not use (the design's memories as
+# registers by default), $4 nextpnr's seed (none by default: nextpnr's own
+# first state).
 build() {
     leave_out=${3:--nobram -nolutram -nosrl -nodsp -nocarry -nowidelut}
+    hold_arg=""
+    [ "$TIMING" != none ] && hold_arg="-o hold-fix"
     d=$WORK/$1
     mkdir -p "$d"
     cp "$HERE/designs/$1"/* "$d/"
     run "cd $1 && yosys -q -l synth.log -p 'read_verilog -sv $2; synth_xilinx -family xcup -top top -flatten $leave_out; write_json design.json' > /dev/null 2>&1 \
         && ../nextpnr-build/nextpnr-himbaechel --chipdb ../ku3p.bin --device $PART -o xdc=design.xdc --json design.json \
-           -o fasm=design.fasm --router router2 ${4:+--seed $4} --write routed.json > pnr.log 2>&1" || { echo "$1: synthesis or place and route failed ($d)"; return 1; }
+           -o fasm=design.fasm $hold_arg --router router2 ${4:+--seed $4} --write routed.json > pnr.log 2>&1" || { echo "$1: synthesis or place and route failed ($d)"; return 1; }
     python3 "$TOOLS/fasm2bit.py" "$DB" xcku3p $PART 0x04A63093 "$d/design.fasm" "$d/design.bit" 2> "$d/fasm2bit.log" || { echo "$1: assembly failed"; return 1; }
     python3 "$TOOLS/locations.py" "$DB" xcku3p "$d/routed.json" > "$d/design.ll" || return 1
+    if [ "$KRAKEN" != none ]; then
+        if "$KRAKEN" check-fasm "$DB" "$d/design.fasm" > "$d/check-fasm.log" 2>&1; then
+            fasm_note="check-fasm=0"
+        else
+            fasm_note="check-fasm=$(wc -l < "$d/check-fasm.log") issues ($d/check-fasm.log)"
+        fi
+    else
+        fasm_note="check-fasm=skipped"
+    fi
+    hold_line=$(grep -E "hold_fix:|Hold:" "$d/pnr.log" | tail -1 | sed 's/^Info: *//')
+    fmax_line=$(grep "Max frequency for clock" "$d/pnr.log" | tail -1 | sed 's/^Info: *//')
+    echo "$1: built ($(stat -c %s "$d/design.bit") B, $fasm_note)${fmax_line:+ | $fmax_line}${hold_line:+ | $hold_line}"
+    [ "$OFFLINE" = 1 ] && return 0
     scp -q "$d/design.bit" "$RIG:/tmp/card-$1.bit" && ssh "$RIG" "cd ~/opt/src && timeout 120 ./cfg 4 load /tmp/card-$1.bit" > "$d/load.log" 2>&1 \
         || { echo "$1: the load failed ($d/load.log)"; return 1; }
 }
 
 blinky() {
     build blinky blinky.v || return 1
+    [ "$OFFLINE" = 1 ] && return 0
     d=$WORK/blinky
     scp -q "$d/design.ll" "$RIG:/tmp/card-blinky.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 count /tmp/card-blinky.ll 2 500" > "$d/count.log" 2>&1
     mhz=$(grep -o -- '-> [0-9.]* MHz' "$d/count.log" | head -1 | cut -d' ' -f2)
@@ -94,6 +133,7 @@ serv() {
     cp "$WORK/serv-source/sw/zephyr_hello.hex" "$WORK/serv/"
     s=serv/servant
     build serv "serv_card.v $s/servant.v $s/servant_gpio.v $s/servant_mux.v $s/servant_ram.v $s/servant_timer.v serv/servile/*.v serv/rtl/*.v" "" "$SERV_SEED" || return 1
+    [ "$OFFLINE" = 1 ] && return 0
     d=$WORK/serv
     # SERV's register file is registers: register r's bit 2k+j is memory[r*16+k][j].
     { head -2 "$d/design.ll"
@@ -127,6 +167,7 @@ picorv32() {
          && { od -An -v -tx4 -w4 firmware.bin | tr -d " "; n=$(( $(stat -c %s firmware.bin) / 4 )); while [ $n -lt 2048 ]; do echo 00000000; n=$((n+1)); done; } > firmware.hex' \
         || { echo "picorv32: the program did not compile"; return 1; }
     build picorv32 "top.v picorv32.v" "-nolutram -nosrl -nodsp -nocarry -nowidelut" || return 1
+    [ "$OFFLINE" = 1 ] && return 0
     { head -2 "$d/design.ll"
       for k in $(seq 0 31); do grep "Net=result\[$k\]$" "$d/design.ll"; done
       grep "Net=led_register$" "$d/design.ll"; } > "$d/watched.ll"
