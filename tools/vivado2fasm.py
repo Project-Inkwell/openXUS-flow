@@ -11,9 +11,11 @@ where the database codes that).
 
     vivado2fasm.py <routes.txt> <sites.txt> [<database> <fabric>] > design.fasm
 """
+import collections
 import glob
 import json
 import os
+import re
 import sys
 
 from equation import truth_table
@@ -96,10 +98,101 @@ def sites(path):
             yield "%s.%s.%s" % (site, bel, pin)
 
 
+def merged_luts(features):
+    """The features with each LUT used both ways (O5 and O6) as one table, as
+    the silicon has it: a 5LUT's bits are its 6LUT's lower half, which O5
+    reads, and O6 reads the upper half (A6 tied high)."""
+    def lut(feature):
+        head, _, value = feature.partition(" = ")
+        if not head.endswith(("LUT.EQN[31:0]", "LUT.EQN[63:0]")):
+            return None
+        prefix, bel, _ = head.rsplit(".", 2)
+        return prefix, bel[0], bel[1], int(value.split("'b")[1], 2)
+
+    features = list(features)
+    tables = {}
+    for feature in features:
+        if lut(feature):
+            prefix, letter, size, table = lut(feature)
+            tables[(prefix, letter, size)] = table
+    for feature in features:
+        if lut(feature):
+            prefix, letter, size, _ = lut(feature)
+            five, six = tables.get((prefix, letter, "5")), tables.get((prefix, letter, "6"))
+            if five is None or six is None:
+                yield feature
+            elif size == "6":
+                table = (six >> 32 << 32) | five
+                yield "%s.%s6LUT.EQN[63:0] = 64'b%s" % (prefix, letter, format(table, "064b"))
+        else:
+            yield feature
+
+
+def _clock_pip_inverts(tt, pw):
+    if "<<->>" in pw and ("CLK_HDISTR_" in pw or "CLK_HROUTE_" in pw):
+        return 1
+    if tt == "RCLK_HDIO" and (pw.startswith("CLK_HROUTE_L") or pw.startswith("CLK_HROUTE_R")) and "CLK_CMT_MUX_" in pw:
+        return 1
+    if (pw.startswith("CLK_VDISTR_") or pw.startswith("CLK_VROUTE_")) and (
+        "SCHMITT_B" in pw or (tt == "CMT_L" and "CLK_CMT_MUX_" in pw)
+    ):
+        return 1
+    return 0
+
+
+def inverted_leaves(routes):
+    """BUFCE_LEAF sites reached through an odd number of inverting clock
+    repeaters (HDISTR/HROUTE L<->R, RCLK_HDIO HROUTE->MUX, and vertical
+    VDISTR/VROUTE receivers). Vivado's bitgen flips their IINV bit silently."""
+    nets = []
+    for line in open(routes):
+        fields = line.rstrip("\n").split("\t")
+        if fields[0] == "net":
+            nets.append([None, []])
+        elif fields[0] == "pin" and nets and fields[2] == "OUT" and len(fields) >= 7:
+            nets[-1][0] = fields[6]
+        elif fields[0] == "pip" and nets and "CLK_" in fields[1]:
+            nets[-1][1].append(fields)
+    for root, net_pips in nets:
+        if not root or not net_pips:
+            continue
+        adj = collections.defaultdict(list)
+        leaves = []
+        for fields in net_pips:
+            tile, rest = fields[1].split("/", 1)
+            tt, pw = rest.split(".", 1)
+            src, dst = fields[3], fields[4]
+            inv = _clock_pip_inverts(tt, pw)
+            adj[src].append((dst, inv))
+            if "<<->>" in pw:
+                adj[dst].append((src, inv))
+            for n in (src, dst):
+                if "_CLK_IN" in n and "BUFCE_ROW" in n:
+                    adj[n].append((n.replace("_CLK_IN", "_CLK_OUT"), 0))
+            m = re.match(r"^(RCLK_INT_[LR]_X\d+Y\d+)/CLK_LEAF_SITES_(\d+)_CLK_IN$", dst)
+            if m:
+                leaves.append((m.group(1), int(m.group(2)), dst))
+        if not leaves:
+            continue
+        par = {root: 0}
+        q = collections.deque([root])
+        while q:
+            u = q.popleft()
+            for v, inv in adj[u]:
+                if v not in par:
+                    par[v] = par[u] ^ inv
+                    q.append(v)
+        for tile, leaf, dst in leaves:
+            if par.get(dst):
+                yield "%s.BUFCE_LEAF_X%d.IINV.INVERT.TRUE" % (tile, leaf)
+
+
 if __name__ == "__main__":
     for tile, to, frm in pips(sys.argv[1]):
         print("%s.%s.%s" % (tile, to, frm))
-    for feature in sites(sys.argv[2]):
+    for feature in merged_luts(sites(sys.argv[2])):
+        print(feature)
+    for feature in inverted_leaves(sys.argv[1]):
         print(feature)
     if len(sys.argv) > 4:
         for tile, to, frm in undriven(sys.argv[1], sys.argv[3], sys.argv[4]):

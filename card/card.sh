@@ -11,6 +11,12 @@
 #             0x00100000 and 0x40000000, as Vivado's own SERV's do
 #   picorv32  PicoRV32 runs its program from block RAM: the count of the
 #             primes below 2048 (309) in its result register, its LED toggling
+#   carry8    a 64-bit adder and a 32-bit subtractor on CARRY8 chains, 256
+#             steps: its checksum 0x9a13f5d4, its LED toggling
+#   uram      a URAM288 written on port A, partly overwritten on port B, read
+#             back on both: its checksum 0x4779d889, its LED toggling
+#   dsp       a pipelined DSP48E2 MAC and a multiplier yosys maps to one: its
+#             checksum 0x13405848, its LED toggling
 #
 # Says PASS or FAIL for each and exits non-zero if any failed. Only the
 # volatile configuration memory is written: never the flash.
@@ -168,23 +174,49 @@ picorv32() {
         || { echo "picorv32: the program did not compile"; return 1; }
     build picorv32 "top.v picorv32.v" "-nolutram -nosrl -nodsp -nocarry -nowidelut" || return 1
     [ "$OFFLINE" = 1 ] && return 0
+    result picorv32 309
+}
+
+# The self-tests: each latches a checksum into `result` and then toggles its
+# LED. The checksums are xsim's over the designs with Vivado 2025.2's unisim
+# models (DSP48E2, URAM288), the clock held until GSR released.
+carry8() {
+    build carry8 carry8.v "-nobram -nolutram -nosrl -nodsp -nowidelut" || return 1
+    [ "$OFFLINE" = 1 ] || result carry8 0x9a13f5d4
+}
+
+uram() {
+    build uram uram.v || return 1
+    [ "$OFFLINE" = 1 ] || result uram 0x4779d889
+}
+
+dsp() {
+    build dsp dsp.v "-nobram -nolutram -nosrl -nocarry -nowidelut" || return 1
+    [ "$OFFLINE" = 1 ] || result dsp 0x13405848
+}
+
+# $1's 32-bit `result` and its LED register, read back: it passes when every
+# read gives $2 and the LED was seen both off and on.
+result() {
+    d=$WORK/$1
     { head -2 "$d/design.ll"
       for k in $(seq 0 31); do grep "Net=result\[$k\]$" "$d/design.ll"; done
       grep "Net=led_register$" "$d/design.ll"; } > "$d/watched.ll"
-    scp -q "$d/watched.ll" "$RIG:/tmp/card-picorv32.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 bits /tmp/card-picorv32.ll 12 400" > "$d/bits.log" 2>&1
-    python3 - "$d/bits.log" <<'EOF2'
+    scp -q "$d/watched.ll" "$RIG:/tmp/card-$1.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 bits /tmp/card-$1.ll 12 400" > "$d/bits.log" 2>&1
+    python3 - "$d/bits.log" "$1" "$2" <<'EOF2'
 import sys
-reads = [line.split()[4] for line in open(sys.argv[1]) if line.startswith("read") and len(line.split()) > 4]
+log, name, want = sys.argv[1], sys.argv[2], int(sys.argv[3], 0)
+reads = [line.split()[4] for line in open(log) if line.startswith("read") and len(line.split()) > 4]
 reads = [bits for bits in reads if len(bits) == 33]
 result = {int(bits[0:32][::-1], 2) for bits in reads}
 led = {bits[32] for bits in reads}
-print("picorv32: %d reads, result %s, LED %s" % (len(reads), sorted(result), sorted(led)))
-sys.exit(0 if reads and result == {309} and led == {"0", "1"} else 1)
+print("%s: %d reads, result %s, LED %s" % (name, len(reads), sorted("0x%08x (%d)" % (v, v) for v in result), sorted(led)))
+sys.exit(0 if reads and result == {want} and led == {"0", "1"} else 1)
 EOF2
 }
 
 failed=0
-for design in ${*:-blinky serv picorv32}; do
+for design in ${*:-blinky serv picorv32 carry8 uram dsp}; do
     if $design; then echo "PASS $design"; else echo "FAIL $design"; failed=1; fi
 done
 exit $failed
