@@ -17,6 +17,12 @@
 #             back on both: its checksum 0x4779d889, its LED toggling
 #   dsp       a pipelined DSP48E2 MAC and a multiplier yosys maps to one: its
 #             checksum 0x13405848, its LED toggling
+#   sysmon    SYSMONE4 over DRP: live on-die temperature (15..95 C) and VCCINT
+#             (0.75..0.95 V), its LED toggling
+#   clkdiv    BUFGCE_DIV dividing CFGMCLK by 4: counts at 11.25 to 13.75 MHz
+#   widelut   MUXF7/MUXF8/MUXF9 wide-LUT muxes: checksum 0x72ba6c59, LED toggling
+#   slicem    SRL16E/SRLC32E shift registers and RAM32X1S/RAM64X1S LUTRAM:
+#             checksum 0xd42fdbd9, LED toggling
 #
 # Says PASS or FAIL for each and exits non-zero if any failed. Only the
 # volatile configuration memory is written: never the flash.
@@ -195,6 +201,53 @@ dsp() {
     [ "$OFFLINE" = 1 ] || result dsp 0x13405848
 }
 
+sysmon() {
+    build sysmon sysmon.v || return 1
+    [ "$OFFLINE" = 1 ] && return 0
+    d=$WORK/sysmon
+    { head -2 "$d/design.ll"
+      for k in $(seq 0 31); do grep "Net=result\[$k\]$" "$d/design.ll"; done
+      grep "Net=led_register$" "$d/design.ll"; } > "$d/watched.ll"
+    scp -q "$d/watched.ll" "$RIG:/tmp/card-sysmon.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 bits /tmp/card-sysmon.ll 12 400" > "$d/bits.log" 2>&1
+    python3 - "$d/bits.log" <<'EOF3'
+import sys
+reads = [line.split()[4] for line in open(sys.argv[1]) if line.startswith("read") and len(line.split()) > 4]
+reads = [bits for bits in reads if len(bits) == 33]
+vals = {int(bits[0:32][::-1], 2) for bits in reads}
+led = {bits[32] for bits in reads}
+ok = len(reads) > 0 and len(vals) == 1 and led == {"0", "1"}
+if vals:
+    v = next(iter(vals))
+    temp_c = (((v >> 16) & 0xffff) * 509.3140064 / 65536.0) - 280.2308787
+    vcc_v = ((v & 0xffff) * 3.0) / 65536.0
+    print("sysmon: %d reads, result 0x%08x (%.2f C, %.4f V), LED %s" % (len(reads), v, temp_c, vcc_v, sorted(led)))
+    ok = ok and (15.0 <= temp_c <= 95.0) and (0.75 <= vcc_v <= 0.95)
+else:
+    print("sysmon: 0 valid reads")
+sys.exit(0 if ok else 1)
+EOF3
+}
+
+clkdiv() {
+    build clkdiv clkdiv.v || return 1
+    [ "$OFFLINE" = 1 ] && return 0
+    d=$WORK/clkdiv
+    scp -q "$d/design.ll" "$RIG:/tmp/card-clkdiv.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 count /tmp/card-clkdiv.ll 2 500" > "$d/count.log" 2>&1
+    mhz=$(grep -o -- '-> [0-9.]* MHz' "$d/count.log" | head -1 | cut -d' ' -f2)
+    echo "clkdiv: counts at ${mhz:-?} MHz"
+    awk -v m="${mhz:-0}" 'BEGIN { exit !(m >= 11.25 && m <= 13.75) }'
+}
+
+widelut() {
+    build widelut widelut.v "-nobram -nolutram -nosrl -nodsp -nocarry" || return 1
+    [ "$OFFLINE" = 1 ] || result widelut 0x72ba6c59
+}
+
+slicem() {
+    build slicem slicem.v "-nobram -nodsp -nocarry -nowidelut" || return 1
+    [ "$OFFLINE" = 1 ] || result slicem 0xd42fdbd9
+}
+
 # $1's 32-bit `result` and its LED register, read back: it passes when every
 # read gives $2 and the LED was seen both off and on.
 result() {
@@ -216,7 +269,7 @@ EOF2
 }
 
 failed=0
-for design in ${*:-blinky serv picorv32 carry8 uram dsp}; do
+for design in ${*:-blinky serv picorv32 carry8 uram dsp sysmon clkdiv widelut slicem}; do
     if $design; then echo "PASS $design"; else echo "FAIL $design"; failed=1; fi
 done
 exit $failed
