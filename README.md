@@ -11,20 +11,36 @@ and bitstream generation using a proof-of-concept bitstream creator (`tools/fasm
 We also have a little script (`card/card.sh`) that we use to run the bitstream on a
 network-connected test rig (an old mainboard) that holds our card.
 
-To run the full flow:
+To run the full flow on hardware:
 
     git clone --recurse-submodules https://github.com/Project-Inkwell/openXUS-flow.git
     RIG=<user>@<rig> openXUS-flow/card/card.sh
 
+To build all bitstreams offline without a test rig:
+
+    OFFLINE=1 openXUS-flow/card/card.sh
+
 ## Testing/Verification
 
-Currently we mainly use `card/card.sh [blinky] [serv] [picorv32]` for checking our DB/nextpnr
-changes. This script builds nextpnr and the chipdb, synthesises, places, routes and generates
-a bitstream. Then loads it into the FPGA's configuration memory and reads its registers back
-to check if the designs behave as expected. For blinky this is just a counter that we can check
-to see if it has reached the expected number at a given clock rate. For the riscv cores, we
-have little assembly programs that write to registers that we then check to see if they
-contain the expected value after the cores have run.
+`card/card.sh` builds `nextpnr`, unpacks `nodes.txt.zst` and `timing.tar.zst` from the `db`
+submodule, generates the timed KU3P chipdb, synthesizes, places, routes, and assembles bitstreams
+for 11 self-tests:
+
+- `blinky` — `STARTUPE3.CFGMCLK` 26-bit counter
+- `serv` — SERV RISC-V core executing a register-file test program
+- `picorv32` — PicoRV32 RISC-V core running from `RAMB36E2` block RAM
+- `carry8` — `CARRY8` carry-chain arithmetic self-test
+- `uram` — `URAM288` UltraRAM write/read self-test
+- `dsp` — `DSP48E2` multiply-accumulate self-test
+- `sysmon` — `SYSMONE4` live die temperature and `VCCINT` DRP readback
+- `clkdiv` — `BUFGCE_DIV` hardware clock divider
+- `widelut` — `MUXF7`/`MUXF8` wide-LUT multiplexer self-test
+- `slicem` — SLICEM `SRL16E`, `SRLC32E`, `RAM32X1S`, and `RAM64X1S` self-test
+- `pll` — `PLLE4_BASE` clock multiplier locked at 1.500000x ratio
+
+Unless `OFFLINE=1` is set, the script loads each bitstream into volatile FPGA SRAM over JTAG and
+reads back the flip-flops to verify hardware behavior. Pass design names as arguments to run a
+subset (for example, `card/card.sh blinky pll`).
 
 The designs and ASM can be found in the `card/designs/` directory.
 

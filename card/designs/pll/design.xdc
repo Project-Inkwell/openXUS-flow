@@ -1,0 +1,7 @@
+set_property PACKAGE_PIN B11 [get_ports led]
+set_property IOSTANDARD LVCMOS33 [get_ports led]
+set_property LOC BUFGCE_X0Y26 [get_cells clk_in_buf]
+set_property LOC PLL_X0Y2 [get_cells pll_inst]
+set_property LOC BUFGCE_X0Y24 [get_cells clk_out_buf]
+create_clock -period 20.0 [get_nets clk_in]
+create_clock -period 13.0 [get_nets clk_pll]

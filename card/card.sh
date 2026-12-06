@@ -49,9 +49,13 @@ fi
 WORK=${WORK:-$HOME/.cache/openxus-flow}
 NEXTPNR=${NEXTPNR:-$REPO/nextpnr}
 DB=${DB:-$REPO/db/xcku3p}
-DEFAULT_TIMING=$HOME/.cache/kraken-ultrascale/export/xcku3p/timing-layout-2/timing
+# Timing data is kept compressed in the database; extract on demand.
+if [ -f "$DB/timing.tar.zst" ] && { [ ! -f "$DB/timing/.stamp" ] || [ "$DB/timing.tar.zst" -nt "$DB/timing/.stamp" ]; }; then
+    zstd -q -d -c "$DB/timing.tar.zst" | tar -C "$DB" -xf - || exit 1
+    touch "$DB/timing/.stamp"
+fi
 if [ "${TIMING:-auto}" = auto ]; then
-    [ -d "$DEFAULT_TIMING" ] && TIMING=$DEFAULT_TIMING || TIMING=none
+    [ -d "$DB/timing" ] && TIMING=$DB/timing || TIMING=none
 fi
 DEFAULT_KRAKEN=$HOME/code/kraken/kraken-2/target/release/kraken
 if [ "${KRAKEN:-auto}" = auto ]; then
@@ -248,6 +252,33 @@ slicem() {
     [ "$OFFLINE" = 1 ] || result slicem 0xd42fdbd9
 }
 
+pll() {
+    build pll pll.v || return 1
+    [ "$OFFLINE" = 1 ] && return 0
+    d=$WORK/pll
+    { head -2 "$d/design.ll"
+      for k in $(seq 0 31); do grep "Net=result\[$k\]$" "$d/design.ll"; done
+      grep "Net=led_register$" "$d/design.ll"; } > "$d/watched.ll"
+    scp -q "$d/watched.ll" "$RIG:/tmp/card-pll.ll" && ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 bits /tmp/card-pll.ll 12 400" > "$d/bits.log" 2>&1
+    python3 - "$d/bits.log" <<'EOF4'
+import sys
+reads = [line.split()[4] for line in open(sys.argv[1]) if line.startswith("read") and len(line.split()) > 4]
+reads = [bits for bits in reads if len(bits) == 33]
+vals = {int(bits[0:32][::-1], 2) for bits in reads}
+led = {bits[32] for bits in reads}
+want = 1048576 * 15 // 10
+ok = len(reads) > 0 and len(vals) == 1 and led == {"0", "1"}
+if vals:
+    v = next(iter(vals))
+    ratio = v / 1048576.0
+    print("pll: %d reads, result %d (ratio %.6f, expected 1.500000), LED %s" % (len(reads), v, ratio, sorted(led)))
+    ok = ok and abs(v - want) <= 16
+else:
+    print("pll: 0 valid reads")
+sys.exit(0 if ok else 1)
+EOF4
+}
+
 # $1's 32-bit `result` and its LED register, read back: it passes when every
 # read gives $2 and the LED was seen both off and on.
 result() {
@@ -269,7 +300,7 @@ EOF2
 }
 
 failed=0
-for design in ${*:-blinky serv picorv32 carry8 uram dsp sysmon clkdiv widelut slicem}; do
+for design in ${*:-blinky serv picorv32 carry8 uram dsp sysmon clkdiv widelut slicem pll}; do
     if $design; then echo "PASS $design"; else echo "FAIL $design"; failed=1; fi
 done
 exit $failed
