@@ -35,7 +35,7 @@ for 11 self-tests:
 - `sysmon` — `SYSMONE4` live die temperature and `VCCINT` DRP readback
 - `clkdiv` — `BUFGCE_DIV` hardware clock divider
 - `widelut` — `MUXF7`/`MUXF8` wide-LUT multiplexer self-test
-- `slicem` — SLICEM `SRL16E`, `SRLC32E`, `RAM32X1S`, and `RAM64X1S` self-test
+- `slicem` — SLICEM `SRL16E`, `SRLC32E`, `RAM32X1S`, `RAM64X1S`, `RAM32X1D`, and `RAM64X1D` self-test
 - `pll` — `PLLE4_BASE` clock multiplier locked at 1.500000x ratio
 
 Unless `OFFLINE=1` is set, the script loads each bitstream into volatile FPGA SRAM over JTAG and

@@ -1,8 +1,8 @@
-// SLICEM (SRL16E / SRLC32E / RAM32X1S / RAM64X1S) self-test for the AS02MC04
-// (xcku3p-ffvb676-2-e): exercises initialized shift registers with tap reads
-// and Q31 output, plus single-port 32x1 and 64x1 distributed LUT RAMs (write
-// then read back over 128 cycles), latches the golden checksum (0xd42fdbd9)
-// into `result`, and blinks `led_register`.
+// SLICEM (SRL16E / SRLC32E / RAM32X1S / RAM64X1S / RAM32X1D / RAM64X1D)
+// self-test for the AS02MC04 (xcku3p-ffvb676-2-e): exercises initialized shift
+// registers plus single-port and dual-port 32x1 and 64x1 distributed LUT RAMs
+// over 128 cycles, latches the golden checksum (0x174a8d06) into `result`, and
+// blinks `led_register`.
 module top(output led);
     wire cfgmclk, clk;
     STARTUPE3 startup (
@@ -23,6 +23,7 @@ module top(output led);
     wire ce  = !step[0] & !step[7];
 
     wire s16_q, s32_q, s32_q31, r32_o, r64_o;
+    wire r32d_spo, r32d_dpo, r64d_spo, r64d_dpo;
 
     SRL16E #(.INIT(16'hA53C)) u_srl16 (
         .Q(s16_q),
@@ -48,7 +49,23 @@ module top(output led);
         .D(din ^ step[5]), .WCLK(clk), .WE(we)
     );
 
-    wire [31:0] acc_next = {acc[30:0], s32_q31} ^ {27'd0, s16_q, s32_q, s32_q31, r32_o, r64_o};
+    wire [4:0] dpra32 = step[4:0] ^ 5'h15;
+    RAM32X1D #(.INIT(32'hCAFE_BABE)) u_ram32d (
+        .SPO(r32d_spo), .DPO(r32d_dpo),
+        .A0(step[0]), .A1(step[1]), .A2(step[2]), .A3(step[3]), .A4(step[4]),
+        .DPRA0(dpra32[0]), .DPRA1(dpra32[1]), .DPRA2(dpra32[2]), .DPRA3(dpra32[3]), .DPRA4(dpra32[4]),
+        .D(din ^ step[2]), .WCLK(clk), .WE(we)
+    );
+
+    wire [5:0] dpra64 = step[5:0] ^ 6'h2A;
+    RAM64X1D #(.INIT(64'hFEDC_BA98_7654_3210)) u_ram64d (
+        .SPO(r64d_spo), .DPO(r64d_dpo),
+        .A0(step[0]), .A1(step[1]), .A2(step[2]), .A3(step[3]), .A4(step[4]), .A5(step[5]),
+        .DPRA0(dpra64[0]), .DPRA1(dpra64[1]), .DPRA2(dpra64[2]), .DPRA3(dpra64[3]), .DPRA4(dpra64[4]), .DPRA5(dpra64[5]),
+        .D(din ^ step[3]), .WCLK(clk), .WE(we)
+    );
+
+    wire [31:0] acc_next = {acc[30:0], s32_q31} ^ {23'd0, s16_q, s32_q, s32_q31, r32_o, r64_o, r32d_spo, r32d_dpo, r64d_spo, r64d_dpo};
 
     always @(posedge clk) begin
         if (!step[7]) begin

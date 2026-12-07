@@ -249,7 +249,7 @@ widelut() {
 
 slicem() {
     build slicem slicem.v "-nobram -nodsp -nocarry -nowidelut" || return 1
-    [ "$OFFLINE" = 1 ] || result slicem 0xd42fdbd9
+    [ "$OFFLINE" = 1 ] || result slicem 0x174a8d06
 }
 
 pll() {
