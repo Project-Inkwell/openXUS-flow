@@ -20,6 +20,7 @@
 #   sysmon    SYSMONE4 over DRP: live on-die temperature (15..95 C) and VCCINT
 #             (0.75..0.95 V), its LED toggling
 #   clkdiv    BUFGCE_DIV dividing CFGMCLK by 4: counts at 11.25 to 13.75 MHz
+#   startup   a synchronized 37-edge burst, sampled in two clock regions
 #   widelut   MUXF7/MUXF8/MUXF9 wide-LUT muxes: checksum 0x72ba6c59, LED toggling
 #   slicem    SRL16E/SRLC32E shift registers and RAM32X1S/RAM64X1S LUTRAM:
 #             checksum 0xd42fdbd9, LED toggling
@@ -232,6 +233,25 @@ sys.exit(0 if ok else 1)
 EOF3
 }
 
+startup() {
+    build startup "burst_clock.v startup.v" || return 1
+    if [ "$TIMING" != none ] && ! grep -Fq 'Sink burst.gate.CE' "$d/pnr.log"; then
+        echo "startup: missing timing path to burst.gate.CE"
+        return 1
+    fi
+    [ "$OFFLINE" = 1 ] && return 0
+    {
+        for bit in $(seq 0 7); do grep -F "Net=edges[$bit]" "$d/design.ll"; done
+        grep -E 'Net=(lower|upper)$' "$d/design.ll"
+    } > "$d/watched.ll"
+    [ "$(wc -l < "$d/watched.ll")" -eq 10 ] || return 1
+    scp -q "$d/watched.ll" "$RIG:/tmp/card-startup.ll" &&
+        ssh "$RIG" "cd ~/opt/src && timeout 60 ./cfg 4 bits /tmp/card-startup.ll 2 200" > "$d/bits.log" 2>&1 || return 1
+    # Bits 9 and 8 are the toggles, bits 7..0 count 37 updates.
+    awk '/^read / { print "startup: " $6; reads++; if ($6 != "0x325") bad=1 }
+         END { exit (reads != 2 || bad) }' "$d/bits.log"
+}
+
 clkdiv() {
     build clkdiv clkdiv.v || return 1
     [ "$OFFLINE" = 1 ] && return 0
@@ -300,7 +320,7 @@ EOF2
 }
 
 failed=0
-for design in ${*:-blinky serv picorv32 carry8 uram dsp sysmon clkdiv widelut slicem pll}; do
+for design in ${*:-blinky serv picorv32 carry8 uram dsp sysmon clkdiv startup widelut slicem pll}; do
     if $design; then echo "PASS $design"; else echo "FAIL $design"; failed=1; fi
 done
 exit $failed

@@ -24,7 +24,7 @@ To build all bitstreams offline without a test rig:
 
 `card/card.sh` builds `nextpnr`, unpacks `nodes.txt.zst` and `timing.tar.zst` from the `db`
 submodule, generates the timed KU3P chipdb, synthesizes, places, routes, and assembles bitstreams
-for 11 self-tests:
+for 12 self-tests:
 
 - `blinky` — `STARTUPE3.CFGMCLK` 26-bit counter
 - `serv` — SERV RISC-V core executing a register-file test program
@@ -34,6 +34,7 @@ for 11 self-tests:
 - `dsp` — `DSP48E2` multiply-accumulate self-test
 - `sysmon` — `SYSMONE4` live die temperature and `VCCINT` DRP readback
 - `clkdiv` — `BUFGCE_DIV` hardware clock divider
+- `startup` — 37 updates after startup, with independent toggles in two clock regions
 - `widelut` — `MUXF7`/`MUXF8` wide-LUT multiplexer self-test
 - `slicem` — SLICEM `SRL16E`, `SRLC32E`, `RAM32X1S`, `RAM64X1S`, `RAM32X1D`, and `RAM64X1D` self-test
 - `pll` — `PLLE4_BASE` clock multiplier locked at 1.500000x ratio
@@ -50,6 +51,25 @@ connected to a CH347-based JTAG-to-USB adapter, which is itself plugged into one
 USB ports of the motherboard. For details, see `tools/ch347/README.md`, and Cupiad's
 great collection of resources for the card/programmer used in this project:
 https://github.com/Cupiad/Alibaba-AS02MC04
+
+### Deterministic startup
+
+The global write enable can reach different registers on different user clock
+cycles. An initial value alone cannot guarantee a common first update. Use a
+synchronous reset or hold the registers disabled until startup has completed
+in each clock domain. See [AMD UG570](https://docs.amd.com/r/en-US/ug570-ultrascale-configuration/Start-up-Sequence-Step-8).
+
+`card/designs/startup/burst_clock.v` synchronizes `STARTUPE3.EOS` on a
+free-running clock. It arms the receiving flip-flops before enabling a second
+`BUFGCE` for a fixed number of cycles. The register enables protect the
+initial state even if the clock pulses during configuration. Run
+`RIG=<user>@<rig> card/card.sh startup` to check the count and both toggles.
+
+Constrain the input clock. The flow propagates its period through `BUFGCE`
+and scales it by `BUFGCE_DIVIDE` for `BUFGCE_DIV`. With a timed KU3P database,
+the clock control checks cover synchronous `BUFGCE.CE`, `BUFGCE_DIV.CE`
+and `BUFGCTRL.S0` against `I0`. The shipped timing data has no corresponding
+`S1` check. A timing pass cannot verify the startup sequence itself.
 
 ## License
 
