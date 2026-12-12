@@ -41,6 +41,11 @@ def load(database, fabric, part):
             words = line.split()
             if words:
                 segbits[words[0]] = [(w.startswith("!"), w.lstrip("!")) for w in words[1:]]
+    for path in glob.glob(os.path.join(database, "ppips_*.db")):
+        for line in open(path):
+            words = line.split()
+            if words[1:] == ["always"]:
+                segbits.setdefault(words[0], [])
     defaults = {}
     for path in glob.glob(os.path.join(database, "defaults_*.db")):
         name = os.path.basename(path)[len("defaults_"):-len(".db")]
